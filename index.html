@@ -1,0 +1,797 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>MIDNIGHT GARDEN No. 02 - SPIDER LILY</title>
+<style>
+  html,body{margin:0;height:100%;background:#05030a;overflow:hidden;touch-action:manipulation;font-family:monospace}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#05030a}
+  canvas{display:block;max-width:100vw;max-height:100vh;image-rendering:auto}
+  #hint{position:fixed;left:0;right:0;bottom:10px;text-align:center;color:#c9a6a0;font:12px/1.4 monospace;opacity:.7;pointer-events:none;transition:opacity 1s}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<div id="hint">tap: pause / play · double-tap: title</div>
+<script>
+'use strict';
+const W=1080, H=1120, FPS=30, PERIOD=15.0, TAU=Math.PI*2;
+const START=2.7, F=1150.0, HORIZON=735.0, EYE=.30, DEPTH=6.0, HEAD=1.84;
+const SHORE=HORIZON + EYE*F/DEPTH;
+const MELT=11.9, FLOWERS=7;
+const OPEN=[0.,.9,.3,1.2,.6,1.5,.15].map(v=>v+2.9);
+const CHARS=" .:-=+*o%#@|/\\~'";
+const IDX={}; for(let i=0;i<CHARS.length;i++) IDX[CHARS[i]]=i;
+const SIZES=[6,7,8,9,10,11,12,14];
+const TONE=".:-=+*o%#@".split('').map(c=>IDX[c]);
+const DIRCH=['-','/','|','\\'].map(c=>IDX[c]);
+
+const NIGHT=[.016,.010,.030];
+const RED=[[.10,.000,.030],[.50,.008,.060],[.96,.060,.095],[1.,.36,.27],[1.,.84,.70]];
+const STEMC=[[.04,.03,.03],[.15,.15,.07],[.42,.34,.13],[.86,.58,.25],[1.,.85,.55]];
+const GOLD=[[.10,.035,.01],[.60,.24,.04],[1.,.62,.12],[1.,.88,.46],[1.,.98,.86]];
+
+function clamp(x,a,b){return x<a?a:x>b?b:x;}
+function smooth(e0,e1,x){let u=clamp((x-e0)/(e1-e0),0,1); return u*u*(3-2*u);}
+function spring(x){x=Math.max(0,x); return 1-Math.exp(-5.2*x)*(Math.cos(6.5*x)+.8*Math.sin(6.5*x));}
+function ramp(pal,b){
+  b=clamp(b,0,1)*(pal.length-1);
+  const i=Math.min(Math.floor(b),pal.length-2);
+  const f=b-i, a=pal[i], c=pal[i+1];
+  return [a[0]+(c[0]-a[0])*f, a[1]+(c[1]-a[1])*f, a[2]+(c[2]-a[2])*f];
+}
+function rgbStr(c,a=1){return `rgba(${clamp(c[0]*255,0,255)|0},${clamp(c[1]*255,0,255)|0},${clamp(c[2]*255,0,255)|0},${a})`;}
+function vlen(x,y,z){return Math.sqrt(x*x+y*y+z*z)||1e-12;}
+function norm3(x,y,z){const l=vlen(x,y,z); return [x/l,y/l,z/l];}
+function stroke(dx,dy){
+  const ang=((Math.atan2(-dy,dx)*180/Math.PI)%180+180)%180;
+  if(ang<22.5) return DIRCH[0];
+  if(ang<67.5) return DIRCH[1];
+  if(ang<112.5) return DIRCH[2];
+  if(ang<157.5) return DIRCH[3];
+  return DIRCH[0];
+}
+function projectPt(px,py,pz){const s=F/pz; return [W/2+px*s, HORIZON-(py-EYE)*s, pz];}
+
+class GlyphCache{
+  constructor(){ this.cache=new Map(); this.fonts=SIZES.map(s=>`bold ${s}px Consolas,'DejaVu Sans Mono','Courier New',monospace`); }
+  get(fIdx,ch,r,g,b){
+    const key=((fIdx*32+ch)*32768 + ((r&31)<<10) + ((g&31)<<5) + (b&31));
+    let v=this.cache.get(key);
+    if(!v){
+      const oc=document.createElement('canvas');
+      const octx=oc.getContext('2d');
+      octx.font=this.fonts[fIdx];
+      const m=octx.measureText(CHARS[ch]);
+      const w=Math.ceil(m.width)+2;
+      const h=SIZES[fIdx]+4;
+      oc.width=w; oc.height=h;
+      octx.font=this.fonts[fIdx];
+      octx.fillStyle=`rgb(${r*8|0},${g*8|0},${b*8|0})`;
+      octx.textBaseline='middle'; octx.textAlign='center';
+      octx.fillText(CHARS[ch], w/2, h/2+1);
+      v={c:oc,w:w/2,h:h/2};
+      this.cache.set(key,v);
+    }
+    return v;
+  }
+  blit(ctx, xs, ys, chars, cols, size){
+    const fIdx=SIZES.reduce((bi,s,i)=>Math.abs(s-size)<Math.abs(SIZES[bi]-size)?i:bi,0);
+    const n=xs.length;
+    for(let i=0;i<n;i++){
+      const col=cols[i]; if(!col) continue;
+      const r=col[0],g=col[1],b=col[2];
+      if(Math.max(r,g,b)<=0.05) continue;
+      const x=xs[i], y=ys[i];
+      if(x<-9||x>W+9||y<-9||y>H+9) continue;
+      const qr=clamp((r*31.99)|0,0,31), qg=clamp((g*31.99)|0,0,31), qb=clamp((b*31.99)|0,0,31);
+      const gph=this.get(fIdx, chars[i], qr,qg,qb);
+      ctx.drawImage(gph.c, (x-gph.w+0.5)|0, (y-gph.h+0.5)|0);
+    }
+  }
+  blitOne(ctx,x,y,ch,col,size){
+    if(Math.max(col[0],col[1],col[2])<=0.05) return;
+    if(x<-9||x>W+9||y<-9||y>H+9) return;
+    const fIdx=SIZES.reduce((bi,s,i)=>Math.abs(s-size)<Math.abs(SIZES[bi]-size)?i:bi,0);
+    const qr=clamp((col[0]*31.99)|0,0,31), qg=clamp((col[1]*31.99)|0,0,31), qb=clamp((col[2]*31.99)|0,0,31);
+    const gph=this.get(fIdx,ch,qr,qg,qb);
+    ctx.drawImage(gph.c,(x-gph.w+0.5)|0,(y-gph.h+0.5)|0);
+  }
+}
+
+function mulberry32(a){return function(){let t=a+=0x6D2B79F5;t=Math.imul(t^t>>>15,t|1);t^=t+Math.imul(t^t>>>7,t|61);return ((t^t>>>14)>>>0)/4294967296;};}
+function randn(rng){let u=0,v=0; while(u===0) u=rng(); while(v===0) v=rng(); return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v);}
+
+class Umbel{
+  constructor(nu,nv,ns,seed){
+    const rng=mulberry32(seed|0);
+    this.nu=nu; this.nv=nv; this.ns=ns;
+    this.u=Array.from({length:nu},(_,i)=>i/(nu-1));
+    this.v=Array.from({length:nv},(_,i)=>-1+2*i/(nv-1));
+    this.s=Array.from({length:ns},(_,i)=>i/(ns-1));
+    this.az=Array.from({length:FLOWERS},(_,i)=>i*TAU/FLOWERS + (rng()*2-1)*.10);
+    this.el=[6,36,12,44,2,30,20].map(d=>d*Math.PI/180);
+    this.roll=Array.from({length:FLOWERS},()=>rng()*TAU);
+    this.lt=Array.from({length:FLOWERS},()=>Array.from({length:6},()=>.93 + rng()*.14));
+    this.ls=Array.from({length:FLOWERS},()=>Array.from({length:7},()=>.90 + rng()*.20));
+    this.ph=Array.from({length:FLOWERS},()=>Array.from({length:7},()=>rng()*TAU));
+  }
+  build(center,size,yaw,opening,shoot,grow,t){
+    // returns {Q,N,S} where Q is [F][6][nu][nv][3], N [F][6][nu][3], S [F][7][ns][3]
+    const Q=[], Nn=[], Spts=[];
+    for(let k=0;k<FLOWERS;k++){
+      const o=opening[k];
+      const el=Math.PI/2 - (Math.PI/2 - this.el[k])*(.10 + .90*smooth(0,.75,o));
+      const az=this.az[k]+yaw;
+      const A=[Math.cos(el)*Math.cos(az), Math.sin(el), Math.cos(el)*Math.sin(az)];
+      const side=[-Math.sin(az), 0, Math.cos(az)];
+      // top = cross(A,side)
+      const top=[A[1]*side[2]-A[2]*side[1], A[2]*side[0]-A[0]*side[2], A[0]*side[1]-A[1]*side[0]];
+      const baseScale=(.10 + .30*o)*size;
+      const base=[center[0]+A[0]*baseScale, center[1]+A[1]*baseScale, center[2]+A[2]*baseScale];
+
+      const Qk=[], Nk=[];
+      for(let j=0;j<6;j++){
+        const psi=this.roll[k] + j*TAU/6;
+        const R=[Math.cos(psi)*side[0]+Math.sin(psi)*top[0], Math.cos(psi)*side[1]+Math.sin(psi)*top[1], Math.cos(psi)*side[2]+Math.sin(psi)*top[2]];
+        const B=[A[1]*R[2]-A[2]*R[1], A[2]*R[0]-A[0]*R[2], A[0]*R[1]-A[1]*R[0]]; // cross(A,R)
+        const breathe=.05*Math.sin(1.5*t + this.ph[k][j%7]);
+        const L=1.26*size*this.lt[k][j]*(.30 + .28*grow + .42*smooth(0,.8,o));
+        // build centerline
+        const Pline=[]; const Tline=[]; const Nline=[];
+        let acc=[0,0,0];
+        for(let iu=0;iu<this.nu;iu++){
+          const u=this.u[iu];
+          const ang=(3+29*o)*Math.PI/180 + ((112*Math.PI/180)*Math.pow(o,1.4) + breathe*o)*Math.pow(u,1.8);
+          const ca=Math.cos(ang), sa=Math.sin(ang);
+          const T=[ca*A[0]+sa*R[0], ca*A[1]+sa*R[1], ca*A[2]+sa*R[2]];
+          const N=[T[1]*B[2]-T[2]*B[1], T[2]*B[0]-T[0]*B[2], T[0]*B[1]-T[1]*B[0]]; // cross(T,B)
+          Tline.push(T); Nline.push(N);
+          if(iu===0){ Pline.push([base[0],base[1],base[2]]); }
+          else {
+            // accumulate using previous T (cumsum style like numpy: cumsum(T,axis)-T[0])
+            // numpy did: P = cumsum(T,2)-T[:, :, :1]; then scaled. Equivalent to cumulative sum of T steps.
+          }
+        }
+        // recompute Pline as cumulative sum
+        let cx=0,cy=0,cz=0;
+        const Pcum=[];
+        for(let iu=0;iu<this.nu;iu++){
+          Pcum.push([cx,cy,cz]);
+          cx+=Tline[iu][0]; cy+=Tline[iu][1]; cz+=Tline[iu][2];
+        }
+        // subtract first? numpy: cumsum(T)-T[:,:1] means first element becomes 0 and uses T[0] as step? Wait.
+        // In numpy: P = np.cumsum(T,2)-T[:, :, :1] gives [0, T0, T0+T1, ...] in terms of steps but shifted so P[0]=0
+        // Yes.
+        // then P = base + P * L/(n-1)
+        const Qj=[]; const Nj=[];
+        for(let iu=0;iu<this.nu;iu++){
+          const u=this.u[iu];
+          const px=base[0]+Pcum[iu][0]*L/(this.nu-1);
+          const py=base[1]+Pcum[iu][1]*L/(this.nu-1);
+          const pz=base[2]+Pcum[iu][2]*L/(this.nu-1);
+          const w=.064*size*Math.pow(Math.sin(Math.PI*Math.pow(clamp(.07+.93*u,0,1),.72)),.75)*(.55+.45*o);
+          const ruffle=.034*size*o*Math.sin(26*u + this.ph[k][j%7]*2);
+          const row=[];
+          for(let iv=0;iv<this.nv;iv++){
+            const vv=this.v[iv];
+            row.push([
+              px + B[0]*(w*vv) + Nline[iu][0]*(ruffle*vv*Math.abs(vv) - .35*w*vv*vv),
+              py + B[1]*(w*vv) + Nline[iu][1]*(ruffle*vv*Math.abs(vv) - .35*w*vv*vv),
+              pz + B[2]*(w*vv) + Nline[iu][2]*(ruffle*vv*Math.abs(vv) - .35*w*vv*vv)
+            ]);
+          }
+          Qj.push(row);
+          Nj.push(Nline[iu]);
+        }
+        Qk.push(Qj); Nk.push(Nj);
+      }
+
+      // filaments
+      const Sk=[];
+      for(let j=0;j<7;j++){
+        const psi=this.roll[k] + .4 + j*TAU/7;
+        const R=[Math.cos(psi)*side[0]+Math.sin(psi)*top[0], Math.cos(psi)*side[1]+Math.sin(psi)*top[1], Math.cos(psi)*side[2]+Math.sin(psi)*top[2]];
+        const sh=shoot[k];
+        const Dline=[];
+        for(let is=0;is<this.ns;is++){
+          const ss=this.s[is];
+          const ang=(9*Math.PI/180) + (26*Math.PI/180)*Math.pow(ss,.8) + 2.6*clamp(1-sh,0,1)*ss*ss;
+          const ca=Math.cos(ang), sa=Math.sin(ang);
+          let D=[ca*A[0]+sa*R[0], ca*A[1]+sa*R[1], ca*A[2]+sa*R[2]];
+          const sway=.10*Math.sin(1.9*t + this.ph[k][j])*ss*ss;
+          D[0]+=sway; D[1]+=1.0*ss*ss; D[2]+=0;
+          D=norm3(D[0],D[1],D[2]);
+          Dline.push(D);
+        }
+        let sx=0,sy=0,sz=0;
+        const Scum=[];
+        for(let is=0;is<this.ns;is++){ Scum.push([sx,sy,sz]); sx+=Dline[is][0]; sy+=Dline[is][1]; sz+=Dline[is][2]; }
+        const Lf=1.40*size*this.ls[k][j]*clamp(sh,0,1.2);
+        const Sj=[];
+        for(let is=0;is<this.ns;is++){
+          Sj.push([base[0]+Scum[is][0]*Lf/(this.ns-1), base[1]+Scum[is][1]*Lf/(this.ns-1), base[2]+Scum[is][2]*Lf/(this.ns-1)]);
+        }
+        Sk.push(Sj);
+      }
+      Q.push(Qk); Nn.push(Nk); Spts.push(Sk);
+    }
+    return {Q:Q, N:Nn, S:Spts};
+  }
+}
+
+class Scene{
+  constructor(){
+    this.canvas=document.getElementById('c');
+    this.canvas.width=W; this.canvas.height=H;
+    this.ctx=this.canvas.getContext('2d');
+    this.glyphs=new GlyphCache();
+    this.showTitle=true;
+    this.time=0; this.paused=false;
+    this.rng=mulberry32(5);
+    this.hero=new Umbel(28,7,48,3); // slightly reduced for mobile perf
+    // rank arrays
+    const rng=this.rng;
+    this.rankP=Array.from({length:FLOWERS},()=>Array.from({length:6},()=>Array.from({length:28},()=>Array.from({length:7},()=>rng()))));
+    this.rankS=Array.from({length:FLOWERS},()=>Array.from({length:7},()=>Array.from({length:48},()=>rng())));
+    this.rankT=Array.from({length:150},()=>Array.from({length:5},()=>rng()));
+    this.grain=Array.from({length:FLOWERS},()=>Array.from({length:6},()=>Array.from({length:28},()=>Array.from({length:7},()=>rng()))));
+
+    // far shore
+    this.far=[];
+    for(let i=0;i<18;i++){
+      const z=26 + (11-26)*i/17;
+      const lane=((i*7 % 18) + (rng()*.5+.25))/18 - .5;
+      const x=(lane + Math.sign(lane||1)*.05)*z*.92;
+      this.far.push({x,z,u:new Umbel(10,3,14,50+i),h:1.0+rng()*.9,s:.62+rng()*.24,
+        t:5.2 + 2.6*Math.abs(x)/(.5*z) + rng()*1.2, yaw:rng()*TAU});
+    }
+    // stars
+    const sn=190;
+    this.stars={x:[],y:[],m:[],p:[]};
+    for(let i=0;i<sn;i++){ this.stars.x.push(rng()*W); this.stars.y.push(rng()*(HORIZON-40)); this.stars.m.push(1+((rng()*4)|0)); this.stars.p.push(rng()*TAU); }
+    // fireflies
+    const fn=34;
+    this.flies={x:[],y:[],z:[],m:[],ph:[]};
+    for(let i=0;i<fn;i++){
+      this.flies.x.push(-3.2+rng()*6.4); this.flies.y.push(.15+rng()*2.45); this.flies.z.push(4.5+rng()*6.5);
+      this.flies.m.push([1+((rng()*3)|0),1+((rng()*3)|0),1+((rng()*3)|0)]);
+      this.flies.ph.push([rng()*TAU,rng()*TAU,rng()*TAU]);
+    }
+    // sparks
+    const spn=FLOWERS*7*26;
+    this.spark={vx:[],vy:[],vz:[],d:[],life:[],k:[]};
+    for(let i=0;i<spn;i++){
+      let vx=randn(rng),vy=randn(rng),vz=randn(rng); const l=vlen(vx,vy,vz); vx/=l;vy/=l;vz/=l;
+      const mag=.25+rng()*.75; this.spark.vx.push(vx*mag); this.spark.vy.push(vy*mag); this.spark.vz.push(vz*mag);
+      this.spark.d.push(rng()*.9); this.spark.life.push(1.1+rng()*1.2); this.spark.k.push(rng());
+    }
+    // water grid (coarser for mobile)
+    this.wx=[]; this.wy=[];
+    for(let gy=0; gy<(H - SHORE + 44)/10; gy++){
+      for(let gx=0; gx<W/8; gx++){
+        this.wx.push((gx+.5)*8);
+        this.wy.push(SHORE-44 + (gy+.5)*10);
+      }
+    }
+    // sky sample grid
+    this.sx=[]; this.sy=[];
+    const step=8;
+    for(let yy=0; yy<H/8; yy++){
+      for(let xx=0; xx<W/8; xx++){ this.sx.push((xx+.5)*8); this.sy.push((yy+.5)*8); }
+    }
+    this.tips=[]; // filament tips for sparks
+  }
+
+  _life(tau){
+    this.stem=smooth(0,2.5,tau);
+    this.bud=smooth(1.5,2.9,tau);
+    this.open=OPEN.map(o=>smooth(0,2.3,tau-o));
+    this.shoot=OPEN.map(o=> (tau>o+.75)?spring((tau-o-.75)/1.25):0);
+    this.yaw=.4+.15*tau;
+    this.full=smooth(3.0,6.5,tau)*(1-smooth(MELT,MELT+2.2,tau));
+    const sway=.05*Math.sin(1.1*tau)*this.stem;
+    this.head=[sway, HEAD*this.stem, DEPTH];
+    this.bend=.16*Math.sin(.5*tau+.4);
+  }
+
+  _stemCurve(s){
+    const x=this.head[0]*s*s + this.bend*Math.sin(Math.PI*s)*this.stem;
+    return [x, this.head[1]*s, DEPTH];
+  }
+
+  _meltPt(P, rank, tau){
+    if(tau<=MELT) return [P[0],P[1],P[2],0];
+    const p=clamp((tau - MELT - 1.05*rank)/1.75,0,1);
+    if(p<=0) return [P[0],P[1],P[2],0];
+    let r=Math.hypot(P[0], P[2]-DEPTH);
+    let a=Math.atan2(P[2]-DEPTH, P[0]) + 1.9*Math.pow(p,1.5);
+    r = r*(1 - .80*Math.pow(p,1.6)) + .22*Math.sin(Math.PI*p)*(rank-.3);
+    const y = P[1]*(1-Math.pow(p,2.1)) + .28*Math.sin(Math.PI*Math.min(1.6*p,1))*rank;
+    return [r*Math.cos(a), y, DEPTH + r*Math.sin(a), p];
+  }
+
+  _sky(tau,ph){
+    const ctx=this.ctx;
+    // render sky at half resolution for mobile performance
+    const SW=(W/2)|0, SH=(H/2)|0;
+    if(!this._skyCanvas){ this._skyCanvas=document.createElement('canvas'); this._skyCanvas.width=SW; this._skyCanvas.height=SH; this._skyCtx=this._skyCanvas.getContext('2d'); this._skyImg=this._skyCtx.createImageData(SW,SH); }
+    const img=this._skyImg;
+    const data=img.data;
+    const [hx,hy]=projectPt(this.head[0],this.head[1],this.head[2]);
+    this.hx=hx; this.hy=hy;
+    const late = tau>4 ? tau : tau+PERIOD;
+    const shoreGlow=smooth(5,8.5,late)*(1-smooth(15,18.4,late));
+    const budGlow=this.bud*(1-.7*this.full)*(1-smooth(MELT,MELT+1.5,tau));
+    for(let yy=0;yy<SH;yy++){
+      const y=yy*2;
+      const tRow=clamp((HORIZON-y)/HORIZON,0,1);
+      let br=NIGHT[0]*(1.0-.45*tRow);
+      let bg=NIGHT[1]*(1.0-.45*tRow);
+      let bb=NIGHT[2]*(1.0-.45*tRow);
+      const mist=Math.exp(-Math.pow((y-HORIZON+22)/62,2));
+      br += mist*(.045 + .135*shoreGlow);
+      bg += mist*(.014 + .010*shoreGlow);
+      bb += mist*(.050 + .030*shoreGlow);
+      const dy=(y-hy)*1.05;
+      const dy2=dy*dy;
+      const below = y>HORIZON;
+      for(let xx=0;xx<SW;xx++){
+        const x=xx*2;
+        let r=br,gc=bg,b=bb;
+        const dx=x-hx;
+        const d2=dx*dx+dy2;
+        const halo=Math.exp(-d2/(330*330))*this.full;
+        r += halo*.145; gc += halo*.006; b += halo*.030;
+        const budH=Math.exp(-d2/(70*70))*budGlow;
+        r += budH*.20; gc += budH*.045; b += budH*.03;
+        if(below){ r=r*.62+NIGHT[0]*.2; gc=gc*.62+NIGHT[1]*.2; b=b*.62+NIGHT[2]*.2; }
+        const idx=(yy*SW+xx)*4;
+        data[idx]=clamp(r*255,0,255)|0;
+        data[idx+1]=clamp(gc*255,0,255)|0;
+        data[idx+2]=clamp(b*255,0,255)|0;
+        data[idx+3]=255;
+      }
+    }
+    this._skyCtx.putImageData(img,0,0);
+    ctx.imageSmoothingEnabled=true;
+    ctx.drawImage(this._skyCanvas,0,0,W,H);
+    // stars
+    for(let i=0;i<this.stars.x.length;i++){
+      const b=.18+.42*(.5+.5*Math.sin(2*this.stars.m[i]*ph + this.stars.p[i]));
+      const ch = b>.5 ? IDX['+'] : IDX['.'];
+      this.glyphs.blitOne(ctx,this.stars.x[i],this.stars.y[i],ch,[.90*b,.78*b,.92*b],8);
+    }
+  }
+
+  _farShore(tau){
+    const t0 = tau>4 ? tau : tau+PERIOD;
+    for(const f of this.far){
+      const on=smooth(0,1.5,t0-f.t)*(1-smooth(0,1.5,t0-14.6-.6*(f.t-5.2)));
+      if(on<=.02) continue;
+      const o=Array(FLOWERS).fill(.25+.75*smooth(0,1.7,t0-f.t));
+      const sh=Array(FLOWERS).fill((t0>f.t+.5)?spring((t0-f.t-.5)/1.2):0);
+      const c=[f.x + .04*Math.sin(1.2*t0+f.z), f.h, f.z];
+      const built=f.u.build(c,.82*f.s,f.yaw+.1*t0,o,sh,1,t0);
+      const haze=Math.exp(-(f.z-8)/15);
+      const flash=1+.8*Math.exp(-Math.pow((t0-f.t-.9)/.35,2));
+      const k=(.45+.55*on)*haze*.80*flash;
+      const sn=Math.max(6, (f.h*F/f.z/6)|0);
+      for(let i=0;i<sn;i++){
+        const s=i/(sn-1);
+        const p=projectPt(c[0], f.h*s, f.z);
+        const col=ramp(STEMC,.30+.25*s);
+        if((i*13%17)/17 < on) this.glyphs.blitOne(this.ctx,p[0],p[1],IDX['|'],[col[0]*k,col[1]*k,col[2]*k],7);
+      }
+      for(let kk=0;kk<FLOWERS;kk++){
+        for(let j=0;j<7;j++){
+          const Sj=built.S[kk][j];
+          for(let i=0;i<Sj.length;i+=2){
+            if(((kk*7+j+i)*19%23)/23 >= on) continue;
+            const p=projectPt(Sj[i][0],Sj[i][1],Sj[i][2]);
+            const b=.42+.30*(i/(Sj.length-1));
+            const col=ramp(RED,b);
+            const i2=Math.min(i+1,Sj.length-1);
+            const p2=projectPt(Sj[i2][0],Sj[i2][1],Sj[i2][2]);
+            this.glyphs.blitOne(this.ctx,p[0],p[1],stroke(p2[0]-p[0],p2[1]-p[1]),[col[0]*k*.85,col[1]*k*.85,col[2]*k*.85],6);
+          }
+          const tip=Sj[Sj.length-1]; const pt=projectPt(tip[0],tip[1],tip[2]);
+          if(on>.3) this.glyphs.blitOne(this.ctx,pt[0],pt[1],IDX['*'],[GOLD[3][0]*k,GOLD[3][1]*k,GOLD[3][2]*k],7);
+        }
+      }
+    }
+  }
+
+  _drawStem(tau){
+    if(this.stem<=.01) return;
+    const ctx=this.ctx; const n=150;
+    const C=[]; for(let i=0;i<n;i++){ C.push(this._stemCurve(i/(n-1))); }
+    const vvals=[-1,-.5,0,.5,1];
+    const gone=smooth(MELT+.5,MELT+1.5,tau);
+    if(gone<1){
+      const left=[], right=[];
+      for(let i=0;i<n;i++){
+        const s=i/(n-1);
+        const wide=.050 - .014*s + .020*this.bud*Math.exp(-Math.pow((s-1)/.035,2));
+        const pr=projectPt(C[i][0],C[i][1],C[i][2]);
+        const w=wide*F/DEPTH;
+        left.push([pr[0]-w, pr[1]]); right.push([pr[0]+w, pr[1]]);
+      }
+      const poly=left.concat(right.reverse());
+      ctx.fillStyle=rgbStr([.085*(1-gone)+NIGHT[0]*gone, .060*(1-gone)+NIGHT[1]*gone, .040*(1-gone)+NIGHT[2]*gone],1);
+      ctx.beginPath(); ctx.moveTo(poly[0][0],poly[0][1]);
+      for(let i=1;i<poly.length;i++) ctx.lineTo(poly[i][0],poly[i][1]);
+      ctx.closePath(); ctx.fill();
+    }
+    for(let i=0;i<n;i+=2){
+      const s=i/(n-1);
+      for(let vi=0;vi<vvals.length;vi++){
+        const vv=vvals[vi];
+        const wide=.050 - .014*s + .020*this.bud*Math.exp(-Math.pow((s-1)/.035,2));
+        const P=[C[i][0]+wide*vv, C[i][1], C[i][2]];
+        const rank=this.rankT[Math.min(i,149)][vi];
+        const mp=this._meltPt(P,rank,tau);
+        const pr=projectPt(mp[0],mp[1],mp[2]);
+        const tip=Math.exp(-(1-s)*this.head[1]/.30)*(1-.55*this.full);
+        const rise=.30*Math.exp(-Math.pow((((s*1.5 - tau*.8)%1.5+1.5)%1.5 - .75)/.10,2));
+        const b=.24 + .26*(1-vv*vv) + .16*(vv<-.2?1:0) + .50*tip + rise*(1-vv*vv);
+        let col=ramp(STEMC,b);
+        const redGlow=.45*this.full*Math.exp(-(1-s)*3.2);
+        col=[col[0]+.55*redGlow, col[1]+.02*redGlow, col[2]+.05*redGlow];
+        const p=mp[3]; let ch;
+        if(p>.04){ const rc=ramp(RED,.75-.3*p); const fade=(1-smooth(.86,1,p)); col=[rc[0]*fade,rc[1]*fade,rc[2]*fade]; ch=IDX['*']; }
+        else { ch = Math.abs(vv)>.9 ? IDX['|'] : IDX[':']; }
+        this.glyphs.blitOne(ctx,pr[0],pr[1],ch,col,9);
+      }
+    }
+  }
+
+  _drawHead(tau){
+    if(this.bud<=.02) return;
+    const h=this.hero;
+    const built=h.build(this.head, 1.0*(.25+.75*this.bud), this.yaw, this.open, this.shoot, this.bud, tau);
+    const solid=1-smooth(MELT,MELT+.55,tau);
+    const ctx=this.ctx;
+    const jobs=[];
+    for(let k=0;k<FLOWERS;k++){
+      for(let j=0;j<6;j++){
+        const Qj=built.Q[k][j];
+        for(let a=0;a<Qj.length-1;a+=2){
+          const e=Math.min(a+2,Qj.length-1);
+          const mid=Qj[a][(Qj[a].length/2)|0];
+          const z=projectPt(mid[0],mid[1],mid[2])[2];
+          jobs.push({z,kind:0,k,j,a,e});
+        }
+      }
+    }
+    const Sm=[];
+    for(let k=0;k<FLOWERS;k++){
+      const Smk=[];
+      for(let j=0;j<7;j++){
+        const Sj=built.S[k][j];
+        const Smj=[];
+        for(let i=0;i<Sj.length;i++) Smj.push(this._meltPt(Sj[i], this.rankS[k][j][i], tau));
+        Smk.push(Smj);
+      }
+      Sm.push(Smk);
+      if(this.shoot[k]>.02){
+        for(let j=0;j<7;j++){
+          for(let a=0;a<built.S[k][j].length;a+=12){
+            const mid=built.S[k][j][Math.min(a+6,built.S[k][j].length-1)];
+            const z=projectPt(mid[0],mid[1],mid[2])[2];
+            jobs.push({z,kind:1,k,j,a,e:Math.min(a+12,built.S[k][j].length)});
+          }
+        }
+      }
+    }
+    jobs.sort((a,b)=>b.z-a.z);
+    const light=norm3(-.35,.85,-.45);
+    for(const job of jobs){
+      if(job.kind===1){
+        const k=job.k,jj=job.j;
+        for(let i=job.a;i<job.e;i++){
+          const mp=Sm[k][jj][i];
+          const pr=projectPt(mp[0],mp[1],mp[2]);
+          const s=i/(h.s.length-1);
+          const orig=built.S[k][jj][i];
+          const p0=projectPt(orig[0],orig[1],orig[2]);
+          let sb=(.50 + .30*s + .30*Math.exp(-Math.pow((((s - tau*.7)%1+1)%1 - .5)/.07,2))) * clamp(.70 + .16*(DEPTH+.6 - p0[2]), .5, 1.05);
+          let col=ramp(RED,sb);
+          const q=mp[3]; let ch;
+          if(q>.03){ const rc=ramp(RED,.9-.4*q); const fade=(1-smooth(.88,1,q)); col=[rc[0]*fade,rc[1]*fade,rc[2]*fade]; ch=IDX['.']; }
+          else { const i2=Math.min(i+1,built.S[k][jj].length-1); const p2=projectPt(built.S[k][jj][i2][0],built.S[k][jj][i2][1],built.S[k][jj][i2][2]); ch=stroke(p2[0]-p0[0],p2[1]-p0[1]); }
+          this.glyphs.blitOne(ctx,pr[0],pr[1],ch,col,9);
+        }
+        continue;
+      }
+      const {k,j,a,e}=job;
+      const Qj=built.Q[k][j]; const Nj=built.N[k][j];
+      if(solid>.03){
+        const px=[], py=[];
+        for(let iu=a;iu<=e;iu++){ const p=projectPt(Qj[iu][0][0],Qj[iu][0][1],Qj[iu][0][2]); px.push(p[0]); py.push(p[1]); }
+        for(let iu=e;iu>=a;iu--){ const last=Qj[iu].length-1; const p=projectPt(Qj[iu][last][0],Qj[iu][last][1],Qj[iu][last][2]); px.push(p[0]); py.push(p[1]); }
+        let bsum=0,count=0;
+        for(let iu=a;iu<=e;iu++){
+          const N=Nj[iu]; const u=iu/(Qj.length-1);
+          const diff=Math.abs(N[0]*light[0]+N[1]*light[1]+N[2]*light[2]);
+          const front=Math.abs(N[2]);
+          const wave=.26*Math.exp(-Math.pow((((u - tau*.55)%1+1)%1 - .5)/.11,2));
+          const young=1-this.open[k];
+          bsum += (.23 + .27*diff + .13*Math.pow(front,3) + .12*u + wave*this.open[k] + .18*young);
+          count++;
+        }
+        const bavg=(bsum/(count||1))*.72;
+        let ccol=ramp(RED,bavg);
+        ccol=[ccol[0]*.62*solid + NIGHT[0]*2*(1-solid), ccol[1]*.62*solid + NIGHT[1]*2*(1-solid), ccol[2]*.62*solid + NIGHT[2]*2*(1-solid)];
+        ctx.fillStyle=rgbStr(ccol,1);
+        ctx.beginPath(); ctx.moveTo(px[0],py[0]); for(let i=1;i<px.length;i++) ctx.lineTo(px[i],py[i]); ctx.closePath(); ctx.fill();
+      }
+      for(let iu=a;iu<=e;iu++){
+        const N=Nj[iu]; const u=iu/(Qj.length-1);
+        const diff=Math.abs(N[0]*light[0]+N[1]*light[1]+N[2]*light[2]);
+        const front=Math.abs(N[2]);
+        const wave=.26*Math.exp(-Math.pow((((u - tau*.55)%1+1)%1 - .5)/.11,2));
+        const young=1-this.open[k];
+        for(let iv=0;iv<Qj[iu].length;iv++){
+          const vv=h.v[iv];
+          let b=.23 + .27*diff + .13*Math.pow(front,3) + .12*u + wave*this.open[k] + .18*young;
+          b = b + .15*Math.exp(-Math.pow(vv/.16,2)) + .19*Math.pow(Math.abs(vv),4) + .09*(this.grain[k][j][iu][iv]-.5);
+          const p0=projectPt(Qj[iu][iv][0],Qj[iu][iv][1],Qj[iu][iv][2]);
+          const shade=clamp(.70 + .36*(DEPTH+.1 - p0[2]), .34, 1.12);
+          b*=shade;
+          let col=ramp(RED,b);
+          const iu2=Math.min(iu+1,Qj.length-1);
+          const p2=projectPt(Qj[iu2][iv][0],Qj[iu2][iv][1],Qj[iu2][iv][2]);
+          const edge=(Math.abs(vv)>.8)||(Math.abs(vv)<.1);
+          let ch = edge ? stroke(p2[0]-p0[0],p2[1]-p0[1]) : TONE[clamp((b*10)|0,1,9)];
+          const rank=this.rankP[k][j][iu][iv];
+          const mp=this._meltPt(Qj[iu][iv], rank, tau);
+          const pr=projectPt(mp[0],mp[1],mp[2]);
+          const p=mp[3];
+          if(p>.03){
+            ch = rank>.72 ? IDX['*'] : (rank>.35 ? IDX['+'] : IDX['.']);
+            const ember=ramp(RED,.70-.25*p + .22*(rank>.9?1:0));
+            const fade=(1-smooth(.80,1,p)) * (this.grain[k][j][iu][iv] > .55*smooth(0,.5,p) ? 1 : 0);
+            col=[ember[0]*fade, ember[1]*fade, ember[2]*fade];
+          }
+          this.glyphs.blitOne(ctx,pr[0],pr[1],ch,col,9);
+        }
+      }
+    }
+    this.tips=[];
+    for(let k=0;k<FLOWERS;k++){
+      const on=clamp(this.shoot[k],0,1)*(1-smooth(MELT,MELT+.7,tau));
+      for(let j=0;j<7;j++){
+        const tip=built.S[k][j][built.S[k][j].length-1];
+        this.tips.push(tip);
+        if(on<=.05) continue;
+        const pr=projectPt(tip[0],tip[1],tip[2]);
+        const near=clamp(.75 + .2*(DEPTH+.5 - pr[2]), .5, 1.1);
+        const pulse=.84 + .16*Math.sin(3*tau + h.ph[k][j]);
+        for(const [off,ch,size] of [[-4,IDX['='],10],[4,IDX['='],10],[0,IDX['@'],11]]){
+          const c=ramp(GOLD,(off===0?.95:.78)*near*pulse);
+          this.glyphs.blitOne(ctx,pr[0]+off,pr[1],ch,[c[0]*on,c[1]*on,c[2]*on],size);
+        }
+      }
+    }
+  }
+
+  _sparks(tau){
+    if(!this.tips.length) return;
+    for(const t0 of [7.1,9.5]){
+      for(let i=0;i<this.spark.d.length;i++){
+        const age=tau - t0 - this.spark.d[i];
+        if(age<=0 || age>=this.spark.life[i]) continue;
+        const src=this.tips[i % this.tips.length];
+        const outv=norm3(src[0]-this.head[0], src[1]-this.head[1], src[2]-this.head[2]);
+        const travel=1-Math.exp(-2.2*age);
+        const px=src[0] + (outv[0]*.55 + this.spark.vx[i]*.62)*travel;
+        const py=src[1] + (outv[1]*.55 + this.spark.vy[i]*.62)*travel - .20*age*age;
+        const pz=src[2] + (outv[2]*.55 + this.spark.vz[i]*.62)*travel;
+        const pr=projectPt(px,py,pz);
+        const f=1-age/this.spark.life[i];
+        const tw=.65+.35*Math.sin(22*age + 40*this.spark.k[i]);
+        const b=Math.pow(f,.7)*tw*(1-smooth(MELT,MELT+.6,tau));
+        const col=ramp(GOLD,.42+.55*b);
+        const bb=clamp(1.5*b,0,1);
+        this.glyphs.blitOne(this.ctx,pr[0],pr[1], b>.62?IDX['*']:(b>.32?IDX['+']:IDX['.']), [col[0]*bb,col[1]*bb,col[2]*bb], 9);
+      }
+    }
+  }
+
+  _fireflies(ph){
+    for(let i=0;i<this.flies.x.length;i++){
+      const a0=this.flies.m[i][0]*ph + this.flies.ph[i][0];
+      const a1=this.flies.m[i][1]*ph + this.flies.ph[i][1];
+      const a2=this.flies.m[i][2]*ph + this.flies.ph[i][2];
+      const pr=projectPt(this.flies.x[i]+.35*Math.sin(a0), this.flies.y[i]+.22*Math.sin(a1), this.flies.z[i]);
+      const b=Math.pow(.5+.5*Math.sin(2*a2),2);
+      const col=ramp(GOLD,.45+.5*b);
+      const k=b*clamp(8/pr[2],.4,1);
+      this.glyphs.blitOne(this.ctx,pr[0],pr[1], b>.6?IDX['o']:IDX['.'], [col[0]*k,col[1]*k,col[2]*k], 9);
+    }
+  }
+
+  _water(tau,ph){
+    const ctx=this.ctx;
+    const y0=Math.floor(SHORE-20);
+    const grad=ctx.createLinearGradient(0,y0,0,H);
+    grad.addColorStop(0,'rgb(10,6,18)'); grad.addColorStop(1,'rgb(4,2,8)');
+    ctx.fillStyle=grad; ctx.fillRect(0,y0,W,H-y0);
+    const stepX=10, stepY=10;
+    for(let y=Math.floor(SHORE); y<H; y+=stepY){
+      const near=clamp((y-HORIZON)/(H-HORIZON),.02,1);
+      const z=EYE*F/Math.max(y-HORIZON,4);
+      for(let x=0;x<W;x+=stepX){
+        const swell=Math.sin(46/Math.sqrt(z) + 5*ph + 2.2*Math.sin(x*.011 + 2*ph))*.6 + Math.sin(71/Math.sqrt(z) - 4*ph + x*.017)*.4;
+        const dx=x-W/2, dyw=(y-SHORE)*3.4;
+        const d=Math.hypot(dx,dyw);
+        const stir=smooth(0,.5,tau)*(1-smooth(2.2,4.2,tau)) + smooth(MELT+1.0,MELT+1.9,tau)*(1-smooth(14.2,15,tau));
+        const rings=Math.sin(d*.085 - 9*tau)*Math.exp(-d/270)*(.25*this.stem*(1-smooth(MELT,14.5,tau)) + stir);
+        const wave=swell + 2.2*rings;
+        const mx=x + wave*(3+15*near);
+        const my=SHORE - (y-SHORE)/.60 + wave*5;
+        let col=this._skyColorAt(mx,my,tau,ph);
+        col=[col[0]*(1.02-.28*near+.22*wave), col[1]*(1.02-.28*near+.22*wave), col[2]*(1.02-.28*near+.22*wave)];
+        const sink=smooth(MELT+1.0,MELT+2.2,tau)*(1-smooth(14.0,15,tau));
+        const glow=Math.exp(-Math.pow(d/190,2))*sink + .25*Math.exp(-Math.pow(d/120,2))*smooth(.1,.8,tau)*(1-smooth(1.6,3,tau));
+        col[0]+=glow*.75*.09*(.6+.4*wave); col[1]+=glow*.05*.09*(.6+.4*wave); col[2]+=glow*.09*.09*(.6+.4*wave);
+        const headPr=projectPt(this.head[0],this.head[1],this.head[2]);
+        const hrx=mx-headPr[0], hry=my-headPr[1];
+        const hglow=Math.exp(-(hrx*hrx + hry*hry*1.2)/(140*140))*this.full;
+        col[0]+=hglow*.22; col[1]+=hglow*.02; col[2]+=hglow*.05;
+        const crest=clamp(wave-.62,0,1)*(.10+.12*near);
+        col[0]+=crest*.55; col[1]+=crest*.36; col[2]+=crest*.56;
+        const fade=(.42+.5*Math.exp(-clamp(y-SHORE,0,999)/45));
+        col=[col[0]*fade+NIGHT[0]*.5, col[1]*fade+NIGHT[1]*.5, col[2]*fade+NIGHT[2]*.5];
+        const lum=Math.max(col[0],col[1],col[2]);
+        if(y>SHORE-8 && lum>.055){
+          let ch;
+          if(lum>.72) ch=IDX['#']; else if(lum>.48) ch=IDX['=']; else if(lum>.28) ch=IDX['~']; else if(lum>.13) ch=IDX['-']; else ch=IDX['.'];
+          this.glyphs.blitOne(ctx,x,y,ch,[clamp(col[0]*1.12,0,1),clamp(col[1]*1.12,0,1),clamp(col[2]*1.12,0,1)],9);
+        }
+      }
+    }
+  }
+
+  _skyColorAt(x,y,tau,ph){
+    if(y<0||y>=HORIZON){
+      const yy=clamp(y,0,HORIZON-1);
+      const tRow=clamp((HORIZON-yy)/HORIZON,0,1);
+      let r=NIGHT[0]*(1.0-.45*tRow), g=NIGHT[1]*(1.0-.45*tRow), b=NIGHT[2]*(1.0-.45*tRow);
+      const late=tau>4?tau:tau+PERIOD;
+      const shoreGlow=smooth(5,8.5,late)*(1-smooth(15,18.4,late));
+      const mist=Math.exp(-Math.pow((yy-HORIZON+22)/62,2));
+      r+=mist*(.045+.135*shoreGlow); g+=mist*(.014+.010*shoreGlow); b+=mist*(.050+.030*shoreGlow);
+      const dx=x-this.hx, dy=(yy-this.hy)*1.05; const d2=dx*dx+dy*dy;
+      const halo=Math.exp(-d2/(330*330))*this.full; r+=halo*.145; g+=halo*.006; b+=halo*.030;
+      const budGlow=this.bud*(1-.7*this.full)*(1-smooth(MELT,MELT+1.5,tau));
+      const budH=Math.exp(-d2/(70*70))*budGlow; r+=budH*.20; g+=budH*.045; b+=budH*.03;
+      return [r,g,b];
+    }
+    return [NIGHT[0]*.25, NIGHT[1]*.25, NIGHT[2]*.3];
+  }
+
+  _koi(t){
+    const show=smooth(5.3,6.2,t)*(1-smooth(8.0,8.9,t));
+    if(show<=.02) return;
+    const q=(t-5.3)/3.6;
+    for(let si=0;si<30;si++){
+      const s=si/29;
+      const wide=(interp(s,[0,.08,.25,.55,.74,.80,1],[.30,.74,1.,.72,.20,.30,1.30]))*23;
+      const back=118*s;
+      const wig=(2+12*Math.pow(s,1.6))*Math.sin(7.5*t - 4.2*s);
+      const px=1010 - 400*q + back;
+      const py=1010 - 46*Math.sin(2.2*q+.3);
+      for(let vi=0;vi<9;vi++){
+        const v=-1+2*vi/8;
+        if(s>.84 && Math.abs(v) < (s-.84)*4) continue;
+        const x=px; const y=py + (wide*v + wig)*.66 + .10*back;
+        const b=(.92 - .40*v*v - .25*smooth(.75,1,s))*(.85+.15*Math.sin(y*.8 + 5*t));
+        const ch = s>.78 ? IDX['-'] : TONE[clamp((b*9)|0,2,9)];
+        const col=ramp(GOLD,b*.88);
+        this.glyphs.blitOne(this.ctx,x,y,ch,[col[0]*show*.74,col[1]*show*.74,col[2]*show*.74],8);
+      }
+    }
+    for(const side of [-1,1]){
+      for(let fi=0;fi<6;fi++){
+        const f=fi/5;
+        for(const k of [0,.4,.8]){
+          const fx=1010 - 400*q + 118*.26 + f*(16+16*k);
+          const fy0=1010 - 46*Math.sin(2.2*q+.3);
+          const fy=fy0 + side*(15 + f*(24-9*k))*.66 + 3;
+          const col=ramp(GOLD,.62-.25*f);
+          this.glyphs.blitOne(this.ctx,fx,fy,(side>0?IDX['\\']:IDX['/']),[col[0]*show*.8,col[1]*show*.8,col[2]*show*.8],7);
+        }
+      }
+    }
+  }
+
+  render(t){
+    t=((t%PERIOD)+PERIOD)%PERIOD;
+    const tau=((t+START)%PERIOD+PERIOD)%PERIOD;
+    const ph=TAU*t/PERIOD;
+    this._life(tau);
+    this._sky(tau,ph);
+    this._farShore(tau);
+    this._fireflies(ph);
+    this._drawStem(tau);
+    this._drawHead(tau);
+    this._sparks(tau);
+    this._water(tau,ph);
+    this._koi(t);
+    this._finish(tau);
+  }
+
+  _finish(){
+    const ctx=this.ctx;
+    const glow=document.createElement('canvas');
+    glow.width=Math.floor(W/10); glow.height=Math.floor(H/10);
+    const gctx=glow.getContext('2d');
+    gctx.drawImage(this.canvas,0,0,glow.width,glow.height);
+    ctx.save();
+    ctx.globalCompositeOperation='screen';
+    ctx.globalAlpha=0.35;
+    ctx.filter='blur(6px)';
+    ctx.drawImage(glow,0,0,W,H);
+    ctx.restore();
+    ctx.filter='none';
+
+    if(this.showTitle){
+      ctx.save();
+      ctx.font="bold 22px Consolas,'DejaVu Sans Mono',monospace";
+      ctx.fillStyle='rgba(255,205,196,0.80)';
+      ctx.textBaseline='top';
+      ctx.fillText('MIDNIGHT GARDEN', 44, 36);
+      ctx.font="bold 16px Consolas,'DejaVu Sans Mono',monospace";
+      ctx.fillStyle='rgba(255,205,196,0.59)';
+      ctx.fillText('No. 02  SPIDER LILY', 44, 66);
+      ctx.font="bold 22px Consolas,'DejaVu Sans Mono',monospace";
+      ctx.fillStyle='rgba(255,205,196,0.80)';
+      const rtxt='pythonwsumy';
+      const tw=ctx.measureText(rtxt).width;
+      ctx.fillText(rtxt, W-44-tw, 36);
+      ctx.restore();
+    }
+  }
+}
+
+function interp(x,xs,ys){
+  if(x<=xs[0]) return ys[0];
+  for(let i=0;i<xs.length-1;i++){
+    if(x<=xs[i+1]){ const t=(x-xs[i])/(xs[i+1]-xs[i]); return ys[i]+(ys[i+1]-ys[i])*t; }
+  }
+  return ys[ys.length-1];
+}
+
+const scene=new Scene();
+let last=performance.now();
+let t=0;
+let paused=false;
+let lastTap=0;
+let showTitle=true;
+const canvas=document.getElementById('c');
+canvas.addEventListener('pointerdown',(e)=>{
+  const now=performance.now();
+  if(now-lastTap < 320){ showTitle=!showTitle; scene.showTitle=showTitle; }
+  else { paused=!paused; }
+  lastTap=now;
+});
+window.addEventListener('keydown',(e)=>{
+  if(e.code==='Space'){ paused=!paused; e.preventDefault(); }
+  if(e.key==='h' || e.key==='H'){ showTitle=!showTitle; scene.showTitle=showTitle; }
+});
+setTimeout(()=>{ const h=document.getElementById('hint'); if(h) h.style.opacity='0'; }, 4000);
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt=Math.min(0.05,(now-last)/1000);
+  last=now;
+  if(!paused){ t=(t+dt)%PERIOD; }
+  scene.showTitle=showTitle;
+  scene.render(t);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
